@@ -134,18 +134,60 @@ test("tool and memory save read stdin with -", async () => {
   expect(calls().map((c) => c.arguments)).toEqual([{ id: "d_1", body: "x" }, { slug: "a/b", content: "multi\nline\n" }]);
 });
 
-test("memory: --json shapes and text", async () => {
-  fake.state.mcp.brain_search = text('[{"slug":"clients/acme","score":0.9}]');
-  fake.state.mcp.brain_read = text("# Page\n\ttab\n");
-  fake.state.mcp.brain_save = text('{"slug":"a","saved":true}');
-  expect(JSON.parse((await cli(["memory", "search", "q", "--json", ...O])).out)).toEqual({ data: [{ slug: "clients/acme", score: 0.9 }] });
-  expect((await cli(["memory", "search", "q", ...O])).out).toContain("clients/acme");
-  expect((await cli(["memory", "get", "a", ...O])).out).toBe("# Page\n\ttab\n");
-  expect(JSON.parse((await cli(["memory", "get", "a", "--json", ...O])).out)).toEqual({ data: "# Page\n\ttab\n" });
-  expect(JSON.parse((await cli(["memory", "save", "a", "t", "--json", ...O])).out)).toEqual({ data: { slug: "a", saved: true } });
-  // a JSON-looking page stays parsed for memory (brain_* parse JSON, fall back to the string)
+// Real shapes: external_agents/brain.rb (search {results}, read {slug, content, author}, save {slug, created}).
+test("memory: --json passes the server's shapes through; text is a table, raw content, or the saved page", async () => {
+  const hit = { slug: "clients/acme", title: "Acme", score: 0.9, snippet: "Renews in March", author: { name: "Abe" } };
+  const page = { slug: "a", content: "# Page\n\ttab\r\n", author: { name: "Abe" } };
+  fake.state.mcp.brain_search = text(JSON.stringify({ results: [hit] }));
+  fake.state.mcp.brain_read = text(JSON.stringify(page));
+  fake.state.mcp.brain_save = text(JSON.stringify({ slug: "a", created: true }));
+  expect(JSON.parse((await cli(["memory", "search", "q", "--json", ...O])).out)).toEqual({ data: { results: [hit] } });
+  const s = await cli(["memory", "search", "q", ...O]);
+  expect(s.out.split("\n")[0]).toMatch(/^slug\s+title\s+score\s+snippet/);
+  expect(s.out).toContain("clients/acme");
+  expect((await cli(["memory", "get", "a", ...O])).out).toBe("# Page\n\ttab\r\n");
+  expect(JSON.parse((await cli(["memory", "get", "a", "--json", ...O])).out)).toEqual({ data: page });
+  expect(JSON.parse((await cli(["memory", "save", "a", "t", "--json", ...O])).out)).toEqual({ data: { slug: "a", created: true } });
+  expect((await cli(["memory", "save", "a", "t", ...O])).out).toMatch(/slug\s+a\s*\ncreated\s+true/);
   const tty = await cli(["memory", "get", "a", ...O], { tty: true });
   expect(tty.out).toBe("# Page\n tab\n");
+  // a bare string page is printed as it is, too
+  fake.state.mcp.brain_read = text("plain\ttext\n");
+  expect((await cli(["memory", "get", "a", ...O])).out).toBe("plain\ttext\n");
+});
+
+test("artifacts list: one row per artifact, a dash row for an empty session, --json passes through", async () => {
+  const data = [
+    { session_id: "1", title: "Plan", artifacts: [{ id: "af_1", name: "a.md", kind: "file", size: 23, updated_at: "2026-12-01T00:00:00Z" }, { id: "af_2", name: "b.png", kind: "image", size: null, updated_at: "2026-12-01T00:00:00Z" }] },
+    { session_id: "2", title: "Empty", artifacts: [] },
+  ];
+  fake.state.mcp.artifacts_list = text(JSON.stringify(data));
+  const r = await cli(["artifacts", "list", ...O]);
+  expect(r.out.split("\n")).toEqual([
+    expect.stringMatching(/^session_id\s+title\s+id\s+name\s+kind\s+size$/),
+    expect.stringMatching(/^1\s+Plan\s+af_1\s+a\.md\s+file\s+23$/),
+    expect.stringMatching(/^1\s+Plan\s+af_2\s+b\.png\s+image\s+-$/),
+    expect.stringMatching(/^2\s+Empty\s+-\s+-\s+-\s+-$/),
+    "",
+  ]);
+  expect(JSON.parse((await cli(["artifacts", "list", "--json", ...O])).out)).toEqual({ data });
+  fake.state.mcp.artifacts_list = text("[]");
+  expect((await cli(["artifacts", "list", ...O])).out).toBe("");
+});
+
+test("server strings lose terminal escapes on a terminal in every text path", async () => {
+  const osc = "a\u001b]0;pwn\u0007b";
+  fake.state.mcp.brain_read = text(JSON.stringify({ slug: "a", content: osc }));
+  fake.state.mcp.brain_search = text(JSON.stringify({ results: [{ slug: osc, title: osc }] }));
+  fake.state.mcp.brain_save = text(osc);
+  fake.state.mcp.artifacts_list = text(JSON.stringify([{ session_id: "1", title: osc, artifacts: [{ id: osc, name: osc, kind: "file", size: 1 }] }]));
+  fake.state.mcp.t = text(osc);
+  fake.state.mcp.skill_read = text(JSON.stringify({ entries: [{ name: osc }] }));
+  for (const args of [["memory", "get", "a"], ["memory", "search", "q"], ["memory", "save", "a", "x"], ["artifacts", "list"], ["tool", "t"], ["skills", "read", "x"]]) {
+    const r = await cli([...args, ...O], { tty: true });
+    expect([args.join(" "), r.out.includes("\u001b"), r.out.includes("\u0007")]).toEqual([args.join(" "), false, false]);
+    expect(r.out).toContain("]0;pwn");
+  }
 });
 
 test("teammate is forbidden (4) with the server message; agent token 4; non-member 3", async () => {

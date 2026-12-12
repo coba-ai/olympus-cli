@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { CliError, print, usage, type Io } from "./core";
 import { clean, keyValue, table } from "./format";
-import { callTool, jsonArg, payload, render, rpc } from "./mcp";
+import { callTool, cell, int, isObj, jsonArg, payload, raw, render, rpc, unknownOutcome } from "./mcp";
 import { checkFlags, type Plan } from "./tasks";
 
 type Opts = Record<string, unknown>;
@@ -11,24 +11,7 @@ type Org = () => Promise<string>;
 declare const OLYMPUS_VERSION: string;
 const VERSION = typeof OLYMPUS_VERSION === "string" ? OLYMPUS_VERSION : "dev";
 
-const isObj = (x: unknown): x is Record<string, any> => x !== null && typeof x === "object" && !Array.isArray(x);
 const MAX_UPLOAD = 256 * 1024;
-
-// Whole-number option within [min, max]; usage error otherwise.
-function intOpt(v: Opts, k: string, min: number, max: number): number | undefined {
-  const s = v[k];
-  if (s === undefined) return undefined;
-  const n = typeof s === "string" && /^\d+$/.test(s) ? Number(s) : NaN;
-  if (!Number.isSafeInteger(n) || n < min || n > max) throw usage(`--${k} must be a whole number from ${min} to ${max}`);
-  return n;
-}
-
-// File text: byte-exact when piped (so it can feed another command), control characters stripped on a terminal.
-function raw(io: Io, s: string): void {
-  if (!io.tty) return io.out(s);
-  const t = clean(s, true);
-  io.out(t.endsWith("\n") ? t : t + "\n");
-}
 
 // A list result may arrive bare or wrapped in one of these keys.
 const LIST_KEYS = ["entries", "results", "artifacts", "tools", "items"];
@@ -38,10 +21,22 @@ function list(p: unknown): unknown {
   return k ? p[k] : p;
 }
 
+// One row per artifact (a session with none gets a row of dashes), the way `artifacts list` is read.
+function artifactRows(p: unknown): string {
+  if (!Array.isArray(p) || !p.every(isObj)) return render(list(p));
+  const rows = p.flatMap((s) => {
+    const files: any[] = Array.isArray(s.artifacts) ? s.artifacts.filter(isObj) : [];
+    return files.length
+      ? files.map((f) => [cell(s.session_id), cell(s.title), cell(f.id), cell(f.name), cell(f.kind), cell(f.size)])
+      : [[cell(s.session_id), cell(s.title), null, null, null, null]];
+  });
+  return rows.length ? table(["session_id", "title", "id", "name", "kind", "size"], rows) : "";
+}
+
 const first = (s: unknown) => clean(String(s ?? "").split("\n")[0]);
 
-export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, now: () => number, signal: AbortSignal = new AbortController().signal): Plan {
-  void now; void signal;
+// cli.ts passes (now, signal) to every plan; nothing here waits, so they are unused.
+export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, _now?: unknown, _signal?: unknown): Plan {
   const [cmd, sub] = pos;
   const where = pos.slice(0, cmd === "guide" || cmd === "tools" || cmd === "tool" ? 1 : 2).join(" ");
   // pos is the full positionals: n = how many follow the command word (and subcommand, for groups).
@@ -52,14 +47,10 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
   };
   const flags = (...allowed: string[]) => checkFlags(v, allowed, where);
 
-  // One tool call; a write that ends in exit 5 may have landed, so the message says so (fail() prints retryHint on a terminal only).
+  // One tool call; a write that ends in exit 5 may have landed.
   const call1 = async (call: Parameters<Plan>[0], org: Org, name: string, args: Record<string, unknown>, write = false) => {
-    try {
-      return await callTool(call, await org(), name, args);
-    } catch (e) {
-      if (write && e instanceof CliError && e.exit === 5) e.body.error.message += " (outcome unknown; check before retrying)";
-      throw e;
-    }
+    const p = callTool(call, await org(), name, args);
+    return write ? unknownOutcome(p) : p;
   };
   const data = (p: unknown, human: () => string) => print(io, json, { data: p }, human);
 
@@ -70,8 +61,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       const r = await rpc(call, await org(), "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "olympus-cli", version: VERSION } });
       if (typeof r.instructions !== "string") throw new CliError(5, { error: { code: "bad_response", message: "unexpected MCP response" } });
       if (json) return print(io, true, { data: { instructions: r.instructions } }, () => "");
-      const s = io.tty ? clean(r.instructions, true) : r.instructions;
-      io.out(s.endsWith("\n") ? s : s + "\n");
+      raw(io, r.instructions.endsWith("\n") ? r.instructions : r.instructions + "\n");
     };
   }
 
@@ -93,7 +83,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       const { result } = await call1(call, org, name, args);
       if (json) return print(io, true, result, () => "");
       const p = payload(result);
-      if (typeof p === "string") raw(io, p);
+      if (typeof p === "string") raw(io, p, true);
       else print(io, false, p, () => render(p));
     };
   }
@@ -104,13 +94,13 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       const [query] = rest(2, 1, 1, "memory search QUERY [--scope org|private|both] [--limit N]");
       const scope = v.scope;
       if (scope !== undefined && !["org", "private", "both"].includes(scope as string)) throw usage("--scope must be org, private or both");
-      const limit = intOpt(v, "limit", 1, 20);
+      const limit = int(v, "limit", 1, 20);
       const args: Record<string, unknown> = { query };
       if (scope !== undefined) args.scope = scope;
       if (limit !== undefined) args.limit = limit;
       return async (call, org) => {
         const p = payload((await call1(call, org, "brain_search", args)).result);
-        data(p, () => (typeof p === "string" ? p : render(list(p))));
+        data(p, () => render(list(p)));
       };
     }
     if (sub === "get") {
@@ -119,7 +109,8 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       return async (call, org) => {
         const p = payload((await call1(call, org, "brain_read", { slug })).result);
         if (json) return data(p, () => "");
-        if (typeof p === "string") raw(io, p);
+        if (typeof p === "string") raw(io, p, true);
+        else if (isObj(p) && typeof p.content === "string") raw(io, p.content, true);
         else print(io, false, p, () => render(p));
       };
     }
@@ -131,7 +122,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
         const args: Record<string, unknown> = { slug, content };
         if (v.private === true) args.private = true;
         const p = payload((await call1(call, org, "brain_save", args, true)).result);
-        data(p, () => (typeof p === "string" ? p : render(p)));
+        data(p, () => render(p));
       };
     }
     throw usage("usage: olympus memory search|get|save");
@@ -144,14 +135,14 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       const args: Record<string, unknown> = v.session !== undefined ? { session_id: v.session } : {};
       return async (call, org) => {
         const p = payload((await call1(call, org, "artifacts_list", args)).result);
-        data(p, () => (typeof p === "string" ? p : render(list(p))));
+        data(p, () => artifactRows(p));
       };
     }
     if (sub === "get") {
       flags("offset", "length");
       const [session, artifact] = rest(2, 2, 2, "artifacts get SESSION ARTIFACT [--offset N] [--length N]");
       const args: Record<string, unknown> = { session_id: session, artifact_id: artifact };
-      const offset = intOpt(v, "offset", 0, Number.MAX_SAFE_INTEGER), length = intOpt(v, "length", 1, 61440);
+      const offset = int(v, "offset", 0, Number.MAX_SAFE_INTEGER), length = int(v, "length", 1, 61440);
       if (offset !== undefined) args.offset = offset;
       if (length !== undefined) args.length = length;
       return async (call, org) => {
@@ -165,9 +156,9 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
           return print(io, false, null, () => `image ${clean(img.mimeType)}, ${bytes} bytes (use --json for the data)`);
         }
         if (isObj(p) && typeof p.text === "string") {
-          raw(io, p.text);
+          raw(io, p.text, true);
           if (p.next_offset !== null && p.next_offset !== undefined) io.err(`more: --offset ${clean(p.next_offset)}\n`);
-        } else print(io, false, p, () => (typeof p === "string" ? p : render(p)));
+        } else print(io, false, p, () => render(p));
       };
     }
     if (sub === "upload") {
@@ -180,6 +171,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
         let text: string;
         if (file === "-") {
           text = await io.stdin();
+          // stdin arrives already decoded: invalid bytes show up as U+FFFD, so any U+FFFD is refused (a file that really holds one is uploaded from its path instead).
           if (Buffer.byteLength(text) > MAX_UPLOAD || text.includes("�")) throw refuse();
         } else {
           let bytes: Uint8Array;
@@ -196,7 +188,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
           }
         }
         const p = payload((await call1(call, org, "artifact_upload", { session_id: session, name, text }, true)).result);
-        data(p, () => (typeof p === "string" ? p : render(p)));
+        data(p, () => render(p));
       };
     }
     throw usage("usage: olympus artifacts list|get|upload");
@@ -209,7 +201,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
       const args: Record<string, unknown> = v.agent !== undefined ? { agent: v.agent } : {};
       return async (call, org) => {
         const p = payload((await call1(call, org, "skills_list", args)).result);
-        data(p, () => (typeof p === "string" ? p : render(list(p))));
+        data(p, () => render(list(p)));
       };
     }
     if (sub === "read") {
@@ -228,7 +220,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
           } catch {}
         }
         if (json) return data(p, () => "");
-        if (typeof p === "string") raw(io, p);
+        if (typeof p === "string") raw(io, p, true);
         else print(io, false, p, () => render(list(p)));
       };
     }
@@ -242,7 +234,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, no
     return async (call, org) => {
       const p = payload((await call1(call, org, "blueprint_read", {})).result);
       data(p, () => {
-        if (!isObj(p)) return typeof p === "string" ? p : render(p);
+        if (!isObj(p)) return render(p);
         const pairs: [string, string | null][] = [];
         for (const [k, x] of Object.entries(p)) {
           if (k === "document") continue;

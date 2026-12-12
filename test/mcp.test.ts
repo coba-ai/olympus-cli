@@ -157,6 +157,7 @@ test("payload", () => {
 test("render", () => {
   expect(render([])).toBe("");
   expect(render("raw\ntext")).toBe("raw\ntext");
+  expect(render("a\u001b]0;x\u0007b\n")).toBe("a]0;xb\n");
   expect(render([{ id: "a", n: 1, nested: { x: 1 } }, { id: "b", n: 2 }])).toBe("id  n\na   1\nb   2");
   expect(render({ name: "x", tags: ["a"], n: null })).toBe('name  x\ntags  ["a"]\nn     -');
   expect(render(["a", "b"])).toBe("a\nb");

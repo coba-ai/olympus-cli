@@ -1,5 +1,5 @@
-import { CliError, seg, usage, type Api } from "./core";
-import { keyValue, table } from "./format";
+import { CliError, seg, usage, type Api, type Io } from "./core";
+import { clean, keyValue, table } from "./format";
 
 // The org's MCP endpoint, spoken through the same api() client as every REST call: bearer token, no Origin header.
 // api() maps HTTP statuses; this adds the JSON-RPC layer on top (error bodies carry a numeric `error.code`).
@@ -36,7 +36,7 @@ export async function rpc(
   return res.result;
 }
 
-// Source: olympus2 app/services/mcp/server.rb UNREACHABLE, BUSY and INTERNAL_ERROR, matched byte for byte.
+// The server's UNREACHABLE, BUSY and INTERNAL_ERROR texts, matched byte for byte.
 // Nothing enforces that they stay in step: a reworded server text falls through to tool_error (exit 6).
 const MACHINE_TEXTS = new Set([
   "Your organization's machine is unreachable. Try again in a minute.",
@@ -70,15 +70,45 @@ export function payload(result: any): unknown {
   }
 }
 
-const isObj = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x);
+export const isObj = (x: unknown): x is Record<string, any> => x !== null && typeof x === "object" && !Array.isArray(x);
 const scalar = (v: unknown) => v === null || ["string", "number", "boolean"].includes(typeof v);
-const cell = (v: unknown): string | null => (v === null || v === undefined ? null : typeof v === "object" ? JSON.stringify(v) : String(v));
+export const cell = (v: unknown): string | null => (v === null || v === undefined ? null : typeof v === "object" ? JSON.stringify(v) : String(v));
 
+// Whole-number option within [min, max]; usage error otherwise.
+export function int(v: Record<string, unknown>, k: string, min: number, max = Infinity): number | undefined {
+  const s = v[k];
+  if (s === undefined) return undefined;
+  const n = typeof s === "string" && /^\d+$/.test(s) ? Number(s) : NaN;
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw usage(`--${k} must be a whole number from ${min}${max === Infinity ? " up" : " to " + max}`);
+  return n;
+}
+
+// File-like text: byte-exact when piped (so it can feed another command), control characters stripped on a terminal;
+// `eol` adds the final newline a terminal needs.
+export function raw(io: Io, s: string, eol = false): void {
+  if (!io.tty) return io.out(s);
+  const t = clean(s, true);
+  io.out(eol && !t.endsWith("\n") ? t + "\n" : t);
+}
+
+// A write that failed with exit 5 may have landed. The sentence goes into the message, not only retryHint, because fail()
+// prints retryHint on a terminal alone and an agent reads piped stderr.
+export async function unknownOutcome<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } catch (e) {
+    if (!(e instanceof CliError) || e.exit !== 5) throw e;
+    const { error } = e.body;
+    throw new CliError(5, { error: { ...error, message: `${error.message} (outcome unknown; check before retrying)` } }, e.retryAfter, e.location, e.status);
+  }
+}
+
+// Server strings are cleaned of control characters (newlines kept) wherever they are rendered.
 export function render(x: unknown): string {
-  if (typeof x === "string") return x;
+  if (typeof x === "string") return clean(x, true);
   if (Array.isArray(x)) {
     if (x.length === 0) return "";
-    if (!x.every(isObj)) return x.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join("\n");
+    if (!x.every(isObj)) return x.map((v) => (typeof v === "string" ? clean(v) : JSON.stringify(v))).join("\n");
     const cols: string[] = [];
     for (const r of x) for (const [k, v] of Object.entries(r)) if (scalar(v) && !cols.includes(k)) cols.push(k);
     if (cols.length === 0) return x.map((r) => JSON.stringify(r)).join("\n");

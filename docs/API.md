@@ -674,19 +674,26 @@ so after exit 5 from a writing tool called that way, check as well.
 - `edit` and `undo` need the `sha256` that `scripts read` shows; the server refuses a stale write.
 - `scripts read PATH` without `--offset` reads every page; `--offset N` reads one. Output is byte-exact when
   piped, so `scripts read` can feed `scripts edit --file -`. The text goes to stdout; stderr gets `sha256 <hex>`,
-  then `redacted` when secrets are masked and, for one page, `more: --offset N` when there is more.
+  then `redacted N` when N secrets are masked (`--json` keeps the server's count; 0 means none) and, for one page, `more: --offset N` when there is more.
   `--json` gives `{"data":{"path","content","sha256","bytes","redacted"}}` (one page: the page as the server
   sent it, with `next_offset`). If the file changes between pages the CLI stops with exit 5
   `changed_while_reading`.
 - Where the read says `redacted`, secrets are masked in what you see: change it with `--old/--new`, not
-  `--file`, or the masks would be written back.
+  `--file`, or the masks would be written back. `scripts run` and `scripts logs` report the same `redacted N`
+  on stderr.
+- `scripts list` prints a table of the files (`--json` has the whole payload: `truncated`, `roots`, `files`); stderr
+  says `truncated` when more files exist. `scripts logs CRON [--profile P] [--limit N]` prints, for each output,
+  a `== <time> ==` line and the output text (byte-exact when piped); `--json` has `outputs` with `at`, `content`
+  and `redacted`.
 - `scripts run PATH [ARG…] [--profile P]` starts a run and waits briefly. With `--wait [--timeout S]`
   (default 330 seconds) the CLI polls `script_run_status` until the run finishes, printing output as it
-  arrives. A finished run exits 0 whatever the script's own exit code; that code is in the output
+  arrives, and reading on after the run finishes until its output is all there (the server returns it in 64 KB
+  pages). A finished run exits 0 whatever the script's own exit code; that code is in the output
   (`exit_code` in `--json`, with the whole output in `output`). Without `--wait` it prints the output so far,
   and stderr gets `state …`, `exit_code …` (when known) and `run_id …`, then, while the run is still going,
   the line to continue with. If a `--wait` ends early (`--timeout`, or the server's own limit) it is exit 5
-  `wait_limit`, and the message holds that line, such as
+  `wait_limit`, and the message holds that line (`--timeout` only goes with `--wait`; with `--json` the error's
+  `details` also hold `{run_id, output, next_offset}`: the output captured so far), such as
   `olympus tool script_run_status '{"run_id":"r_1","offset":4096}'`. At most 10 `ARG`s; put flags meant for the
   script after `--`.
 
@@ -702,8 +709,13 @@ olympus scripts undo collectors/daily.py --sha256 <hex> --org acme
 - `artifacts upload` is text only (UTF-8, 256 KB at most); the name defaults to the file's name and is
   required with `-`. For a binary or bigger file, ask for a link with `olympus tool artifact_upload_url`
   and `curl` to it.
+- `artifacts list` prints one row per file (session_id, title, id, name, kind, size; a session with no files gets a
+  row of dashes); `--json` has the sessions with their `artifacts`.
+- `memory get` prints the page `content` as is when piped; `--json` has `{slug, content, author}`.
+- `memory save --private` stores the page under your own private area (`private/u<id>/SLUG` on the server), so the
+  slug a later `memory search` shows is that longer one, not the one you gave.
 - `artifacts get` prints the file text; when more remains, stderr says `more: --offset N`. An image prints a
-  one-line summary on a terminal; `--json` has the data.
+  one-line summary, on a terminal or not; `--json` has the data.
 - `blueprint show` runs `blueprint_read`. Where Blueprint is off for the organization, `blueprint_*` and
   `dashboard_*` are hidden from `tools/list` and a call returns a tool error (exit 6).
 

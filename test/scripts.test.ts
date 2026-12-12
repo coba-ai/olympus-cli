@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../src/cli";
+import { scriptsPlan } from "../src/scripts";
 import type { Io } from "../src/core";
 import { startFake, TOKENS } from "./fake-api";
 
@@ -33,7 +34,7 @@ async function cli(args: string[], o: { stdin?: string; tty?: boolean; sleep?: I
 const calls = () => fake.state.mcpCalls.filter((c) => c.method === "tools/call").map((c) => [c.name, c.arguments]);
 
 test("each subcommand maps to its tool call", async () => {
-  fake.state.mcp.script_read = tx({ path: "p", content: "x", sha256: H, bytes: 1, offset: 0, next_offset: null, redacted: false });
+  fake.state.mcp.script_read = tx({ path: "p", content: "x", sha256: H, bytes: 1, offset: 0, next_offset: null, redacted: 0 });
   fake.state.mcp.script_run = tx({ run_id: "r1", state: "done", exit_code: 0, output: "", next_offset: 0, past_wait_limit: false });
   const table: [string[], string, unknown][] = [
     [["list"], "scripts_list", {}],
@@ -88,7 +89,7 @@ test("usage errors exit 1 before any request", async () => {
 });
 
 const page = (content: string, offset: number, next: number | null, sha = H, extra: object = {}) =>
-  tx({ path: "p", content, sha256: sha, bytes: 99, offset, next_offset: next, redacted: false, ...extra });
+  tx({ path: "p", content, sha256: sha, bytes: 99, offset, next_offset: next, redacted: 0, ...extra });
 
 test("read follows pages byte-exact and round-trips through edit --file -", async () => {
   const original = "a\tb\r\nline 2 é日本 \u{1F600}\n\n  trailing  ";
@@ -106,12 +107,14 @@ test("read follows pages byte-exact and round-trips through edit --file -", asyn
 });
 
 test("read: tty cleans, single page reports more, redacted noted, json shapes", async () => {
-  fake.state.mcp.script_read = [page("a\u001b[31m\tb\n", 0, 7, H, { redacted: true })];
+  fake.state.mcp.script_read = [page("a\u001b[31m\tb\n", 0, 7, H, { redacted: 2 })];
   const t = await cli(["scripts", "read", "p", "--offset", "0"], { tty: true });
   expect(t.out).toBe("a[31m b\n");
-  expect(t.err).toBe(`sha256 ${H}\nredacted\nmore: --offset 7\n`);
+  expect(t.err).toBe(`sha256 ${H}\nredacted 2\nmore: --offset 7\n`);
   fake.state.mcp.script_read = [page("A", 0, 1), page("B", 1, null)];
-  expect(JSON.parse((await cli(["scripts", "read", "p", "--json"])).out)).toEqual({ data: { path: "p", content: "AB", sha256: H, bytes: 99, redacted: false } });
+  expect(JSON.parse((await cli(["scripts", "read", "p", "--json"])).out)).toEqual({ data: { path: "p", content: "AB", sha256: H, bytes: 99, redacted: 0 } });
+  fake.state.mcp.script_read = [page("A", 0, 1, H, { redacted: 3 })];
+  expect(JSON.parse((await cli(["scripts", "read", "p", "--offset", "0", "--json"])).out).data.redacted).toBe(3);
   fake.state.mcp.script_read = [page("A", 0, 1)];
   expect(JSON.parse((await cli(["scripts", "read", "p", "--offset", "0", "--json"])).out).data).toMatchObject({ content: "A", next_offset: 1, offset: 0 });
 });
@@ -124,19 +127,49 @@ test("read: sha change between pages exits 5", async () => {
   expect(r.out).toBe("");
 });
 
-test("list and logs render payloads; --json wraps", async () => {
-  const rows = [{ path: "a.py", bytes: 3 }, { path: "b.py", bytes: 4 }];
-  fake.state.mcp.scripts_list = tx(rows);
+// Real shapes: companion routes/scripts.ts GET /scripts/list, and cron_logs (outputs[].redacted is a count).
+const listing = {
+  truncated: false,
+  roots: [{ key: "scripts", profile: "default", runnable: true }],
+  files: [
+    { path: "collectors/a.py", bytes: 3, mtime: "2026-12-01T00:00:00.000Z", editable: true, runnable: true, skill: null, used_by: ["morning"] },
+    { path: "b.sh", bytes: 4, mtime: "2026-12-02T00:00:00.000Z", editable: false, runnable: true, skill: "s", used_by: [] },
+  ],
+};
+
+test("scripts list: a table of files, a truncation note, --json passes the payload through", async () => {
+  fake.state.mcp.scripts_list = tx(listing);
   const t = await cli(["scripts", "list"]);
-  expect(t.out).toContain("a.py");
-  expect(t.out).toContain("PATH".toLowerCase());
-  expect(JSON.parse((await cli(["scripts", "list", "--json"])).out)).toEqual({ data: rows });
-  fake.state.mcp.cron_logs = tx("log text");
-  expect((await cli(["scripts", "logs", "c"])).out).toBe("log text\n");
-  expect(JSON.parse((await cli(["scripts", "logs", "c", "--json"])).out)).toEqual({ data: "log text" });
+  expect(t.out.split("\n")[0]).toMatch(/^path\s+bytes\s+mtime\s+editable\s+runnable\s+skill/);
+  expect(t.out).toMatch(/collectors\/a\.py\s+3\s+2026-12-01T00:00:00\.000Z\s+true\s+true/);
+  expect(t.out).not.toContain("{");
+  expect(t.err).toBe("");
+  fake.state.mcp.scripts_list = tx({ ...listing, truncated: true });
+  expect((await cli(["scripts", "list"])).err).toContain("truncated");
+  expect(JSON.parse((await cli(["scripts", "list", "--json"])).out)).toEqual({ data: { ...listing, truncated: true } });
 });
 
-const st = (o: object) => tx({ run_id: "r_1", state: "running", exit_code: null, output: "", next_offset: 0, past_wait_limit: false, ...o });
+test("scripts logs: a == at == header and the raw content per output, redacted count on stderr", async () => {
+  const logs = {
+    cron_id: "c1", name: "morning", profile: "default",
+    outputs: [{ at: "2026-12-02 06:00", content: "one\ttab\r\nline", redacted: 2 }, { at: "2026-12-01 06:00", content: "two\n", redacted: 1 }],
+  };
+  fake.state.mcp.cron_logs = tx(logs);
+  const t = await cli(["scripts", "logs", "morning"]);
+  expect(t.out).toBe("== 2026-12-02 06:00 ==\none\ttab\r\nline\n== 2026-12-01 06:00 ==\ntwo\n");
+  expect(t.err).toBe("redacted 3\n");
+  fake.state.mcp.cron_logs = tx({ ...logs, outputs: [{ at: "t", content: "a\u001b]0;x\u0007b", redacted: 0 }] });
+  const tty = await cli(["scripts", "logs", "morning"], { tty: true });
+  expect(tty.out).toBe("== t ==\na]0;xb\n");
+  expect(tty.err).toBe("");
+  fake.state.mcp.cron_logs = tx(logs);
+  expect(JSON.parse((await cli(["scripts", "logs", "morning", "--json"])).out)).toEqual({ data: logs });
+});
+
+// Real shape: companion lib/scriptRuns.ts RunStatus (redacted is a count).
+const stObj = (o: object) => ({ run_id: "r_1", path: "p", state: "running", exit_code: null, started_at: "2026-12-01T00:00:00Z", finished_at: null, elapsed_s: 1, output: "", next_offset: 0, past_wait_limit: false, redacted: 0, ...o });
+const st = (o: object) => tx(stObj(o));
+const PAGE = 64 * 1024;
 
 test("run without --wait prints output, status lines and the continue hint", async () => {
   fake.state.mcp.script_run = st({ output: "hi\n", next_offset: 3 });
@@ -158,6 +191,7 @@ test("--wait: retry_after_s sleeps, otherwise re-polls at once, offsets and outp
     st({ output: "b", next_offset: 2 }),
     st({ output: "c", next_offset: 3, retry_after_s: 2 }),
     st({ state: "done", exit_code: 3, output: "d", next_offset: 4 }),
+    st({ state: "done", exit_code: 3, output: "", next_offset: 4 }), // a finished run is read on until a page is empty
   ];
   const slept: number[] = [];
   const r = await cli(["scripts", "run", "p", "--wait"], { sleep: async (ms) => { slept.push(ms); } });
@@ -166,17 +200,18 @@ test("--wait: retry_after_s sleeps, otherwise re-polls at once, offsets and outp
   expect(slept).toEqual([4000, 2000]);
   expect(calls().slice(1)).toEqual([
     ["script_run_status", { run_id: "r_1", offset: 1 }], ["script_run_status", { run_id: "r_1", offset: 2 }], ["script_run_status", { run_id: "r_1", offset: 3 }],
+    ["script_run_status", { run_id: "r_1", offset: 4 }],
   ]);
   expect(r.err).toContain("exit_code 3");
 });
 
 test("--wait --json prints one final object with all output", async () => {
   fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
-  fake.state.mcp.script_run_status = [st({ state: "done", exit_code: 3, output: "b", next_offset: 2 })];
+  fake.state.mcp.script_run_status = [st({ state: "done", exit_code: 3, output: "b", next_offset: 2, redacted: 2 }), st({ state: "done", exit_code: 3, next_offset: 2, redacted: 2 })];
   const r = await cli(["scripts", "run", "p", "--wait", "--json"]);
   expect(r.code).toBe(0);
   expect(r.out.trim().split("\n")).toHaveLength(1);
-  expect(JSON.parse(r.out)).toEqual({ data: { run_id: "r_1", state: "done", exit_code: 3, output: "ab", next_offset: 2, past_wait_limit: false } });
+  expect(JSON.parse(r.out)).toEqual({ data: stObj({ state: "done", exit_code: 3, output: "ab", next_offset: 2, redacted: 2 }) });
 });
 
 test("--wait: past_wait_limit and deadline exit 5 with the exact hint", async () => {
@@ -199,6 +234,105 @@ test("--wait: abort exits 130 naming the run", async () => {
   const r = await cli(["scripts", "run", "p", "--wait"], { signal: ctl.signal, sleep: async () => { ctl.abort(); } });
   expect(r.code).toBe(130);
   expect(r.err).toContain("r_1");
+});
+
+test("--wait: a run that finishes in the first reply is still read to the end, page after page", async () => {
+  const p1 = "x".repeat(PAGE), p2 = "y".repeat(PAGE), p3 = "end\n";
+  fake.state.mcp.script_run = st({ state: "done", exit_code: 0, output: p1, next_offset: PAGE });
+  fake.state.mcp.script_run_status = [
+    st({ state: "done", exit_code: 0, output: p2, next_offset: 2 * PAGE }),
+    st({ state: "done", exit_code: 0, output: p3, next_offset: 2 * PAGE + 4 }),
+    st({ state: "done", exit_code: 0, output: "", next_offset: 2 * PAGE + 4 }),
+  ];
+  const r = await cli(["scripts", "run", "p", "--wait"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(p1 + p2 + p3);
+  expect(calls().slice(1)).toEqual([
+    ["script_run_status", { run_id: "r_1", offset: PAGE }], ["script_run_status", { run_id: "r_1", offset: 2 * PAGE }], ["script_run_status", { run_id: "r_1", offset: 2 * PAGE + 4 }],
+  ]);
+  // a server that stops advancing ends the read instead of looping
+  fake.state.mcp.script_run = st({ state: "done", output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = (_a: unknown, _n: number) => st({ state: "done", output: "a", next_offset: 1 });
+  expect((await cli(["scripts", "run", "p", "--wait"])).code).toBe(0);
+});
+
+test("run without --wait: the continue line appears for a live run or a full page, and the redacted count is reported", async () => {
+  fake.state.mcp.script_run = st({ state: "done", exit_code: 0, output: "x".repeat(PAGE), next_offset: PAGE, redacted: 4 });
+  const r = await cli(["scripts", "run", "p"]);
+  expect(r.err).toContain(`olympus tool script_run_status '{"run_id":"r_1","offset":${PAGE}}'`);
+  expect(r.err).toContain("redacted 4");
+  fake.state.mcp.script_run = st({ state: "queued" });
+  expect((await cli(["scripts", "run", "p"])).err).toContain("olympus tool script_run_status");
+  fake.state.mcp.script_run = st({ state: "lost" });
+  expect((await cli(["scripts", "run", "p"])).err).not.toContain("olympus tool");
+});
+
+test("--timeout without --wait is a usage error", async () => {
+  const r = await cli(["scripts", "run", "p", "--timeout", "5"]);
+  expect([r.code, r.out]).toEqual([1, ""]);
+  expect(fake.state.mcpCalls).toEqual([]);
+});
+
+test("--wait --json early ends carry the captured output, run_id and next_offset, agreeing with the hint", async () => {
+  const hint = (e: any) => JSON.parse(/'(\{[^']*\})'/.exec(e.error.message)![1]!);
+  // server's own wait limit
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = [st({ output: "b", next_offset: 2 }), st({ output: "c", next_offset: 3, past_wait_limit: true })];
+  const a = JSON.parse((await cli(["scripts", "run", "p", "--wait", "--json"])).err);
+  expect(a.error.code).toBe("wait_limit");
+  expect(a.error.details).toEqual({ run_id: "r_1", output: "abc", next_offset: 3 });
+  expect(hint(a).offset).toBe(a.error.details.next_offset);
+  // --timeout
+  let t = 0;
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = [st({ output: "b", next_offset: 2 })];
+  const b = JSON.parse((await cli(["scripts", "run", "p", "--wait", "--timeout", "2", "--json"], { now: () => (t += 1000) })).err);
+  expect(b.error.details).toEqual({ run_id: "r_1", output: "ab", next_offset: 2 });
+  expect(hint(b).offset).toBe(2);
+  // abort
+  const ctl = new AbortController();
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1, retry_after_s: 5 });
+  const c = await cli(["scripts", "run", "p", "--wait", "--json"], { signal: ctl.signal, sleep: async () => { ctl.abort(); } });
+  expect(c.code).toBe(130);
+  expect(JSON.parse(c.err).error.details).toEqual({ run_id: "r_1", output: "a", next_offset: 1 });
+  // a failed poll (machine unreachable) after some output
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = [st({ output: "b", next_offset: 2 }), { isError: true, text: "Your organization's machine is unreachable. Try again in a minute." }];
+  const d = await cli(["scripts", "run", "p", "--wait", "--json"]);
+  expect(d.code).toBe(5);
+  const de = JSON.parse(d.err);
+  expect(de.error.code).toBe("machine_unavailable");
+  expect(de.error.details).toEqual({ run_id: "r_1", output: "ab", next_offset: 2 });
+  expect(hint(de).offset).toBe(2);
+  // text mode streamed the output, so only the hint is needed there
+  fake.state.mcp.script_run_status = [st({ output: "b", next_offset: 2, past_wait_limit: true })];
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  const e = await cli(["scripts", "run", "p", "--wait"]);
+  expect([e.out, e.code]).toEqual(["ab", 5]);
+  expect(e.err).toContain(`"offset":2`);
+});
+
+test("--wait: each status request is capped at the time left before --timeout", async () => {
+  const timeouts: (number | undefined)[] = [];
+  let t = 0;
+  const reply = (o: object) => ({ jsonrpc: "2.0", id: 1, result: tx(stObj(o)) });
+  const answers = [reply({ output: "a", next_offset: 1 }), reply({ output: "b", next_offset: 2 }), reply({ state: "done", exit_code: 0, next_offset: 2 })];
+  const api: any = async (_m: string, _p: string, _b: unknown, ms?: number) => {
+    timeouts.push(ms);
+    return answers.shift();
+  };
+  let out = "";
+  const io: Io = { env: {}, home: "", stdin: async () => "", out: (x) => { out += x; }, err: () => {} };
+  await scriptsPlan(["run", "p"], { wait: true, timeout: "10" }, io, false, () => t).call(null, api, async () => "acme");
+  expect(out).toBe("ab");
+  // start (default), then the polls: 10 s budget, clock at 0 -> the poll gets min(60 s, left) but never under 1 s
+  expect(timeouts[1]).toBe(10_000);
+  t = 0;
+  timeouts.length = 0;
+  const clock = [0, 9_500, 9_500, 9_500, 9_500];
+  answers.push(reply({ output: "a", next_offset: 1 }), reply({ state: "done", exit_code: 0, output: "", next_offset: 1 }));
+  await scriptsPlan(["run", "p"], { wait: true, timeout: "10" }, io, false, () => clock.shift() ?? 9_500).call(null, api, async () => "acme");
+  expect(timeouts[1]).toBe(1000);
 });
 
 test("errors: isError 6, machine text 5 with outcome unknown on writes", async () => {
