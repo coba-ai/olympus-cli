@@ -575,7 +575,7 @@ POST /orgs/:org/mcp        Authorization: Bearer oly_…        Content-Type: ap
   argument. A tool that is not listed for the organization answers like that too.
 - Protocol errors are JSON-RPC `error`s: `-32602` with "Unknown tool." or "Arguments must be an object.".
 
-### Tools, as of olympus2 642786bd
+### Tools
 
 `*` is required. Reads are safe to repeat; the rest change something.
 
@@ -642,9 +642,11 @@ takes the arguments object as JSON, or `-` for stdin; it defaults to `{}`.
 Text is the default and may change. `--json` is the stable contract:
 
 - Per-tool commands print `{"data":<payload>}` on one line: the tool's JSON, else its text, else its
-  content blocks.
-- `olympus tool` prints the raw MCP `result` (`content`, and `isError` when set).
+  content blocks. `guide` prints `{"data":{"instructions":"…"}}` and `tools` prints `{"data":{"tools":[…]}}`.
+- `olympus tool` prints the raw MCP `result` (`content`, and `isError` when set), not wrapped in `data`.
+  A tool that said no is exit 6 with the error on stderr; there is no result on stdout.
 - Errors go to stderr as `{"error":{"code","message"}}`.
+- The text forms (piped or not) are for people and may change; do not parse them.
 
 ```sh
 olympus memory search "pricing" --org acme --json
@@ -659,25 +661,34 @@ olympus guide --org acme
 | 2 | not signed in, or a bad token |
 | 3 | not a member, or unknown organization; or `unknown_tool` |
 | 4 | `forbidden`: not an owner or admin, or an organization agent's key |
-| 5 | network, timeout, 429 or 5xx; `machine_unavailable` (the machine is unreachable or busy, or Olympus had an internal error: retry); `invalid_request`; past the wait limit |
+| 5 | network, timeout, 429 or 5xx; `machine_unavailable` (the machine is unreachable or busy, or Olympus had an internal error: retry); `wait_limit` (`scripts run --wait` ended early: still running); `changed_while_reading` (a script changed between pages: read again); `invalid_request` (the CLI sent a bad envelope); `rpc_error` (another JSON-RPC error); `bad_response` (the reply was not what the CLI expects) |
 | 6 | `tool_error`: the tool said no, and the message says why; also `invalid_params` |
-| 130 | Ctrl-C during `--wait` |
+| 130 | Ctrl-C, while waiting or while starting a run |
 
-On exit 5 from a write (memory save, artifacts upload, scripts edit, undo or run) the outcome is unknown:
-check before retrying.
+On exit 5 from a write (memory save, artifacts upload, scripts edit, undo or run) the message ends with
+"(outcome unknown; check before retrying)": check before retrying. `olympus tool` does not add that sentence,
+so after exit 5 from a writing tool called that way, check as well.
 
 ### Scripts
 
 - `edit` and `undo` need the `sha256` that `scripts read` shows; the server refuses a stale write.
 - `scripts read PATH` without `--offset` reads every page; `--offset N` reads one. Output is byte-exact when
-  piped, so `scripts read` can feed `scripts edit --file -`.
+  piped, so `scripts read` can feed `scripts edit --file -`. The text goes to stdout; stderr gets `sha256 <hex>`,
+  then `redacted` when secrets are masked and, for one page, `more: --offset N` when there is more.
+  `--json` gives `{"data":{"path","content","sha256","bytes","redacted"}}` (one page: the page as the server
+  sent it, with `next_offset`). If the file changes between pages the CLI stops with exit 5
+  `changed_while_reading`.
 - Where the read says `redacted`, secrets are masked in what you see: change it with `--old/--new`, not
   `--file`, or the masks would be written back.
 - `scripts run PATH [ARG…] [--profile P]` starts a run and waits briefly. With `--wait [--timeout S]`
-  (default 330) the CLI polls `script_run_status` until the run finishes. A finished run exits 0 whatever
-  the script's own exit code; that code is in the output (`exit_code` in `--json`). If the wait ends early
-  the CLI prints the exact line to continue with, such as
-  `olympus tool script_run_status '{"run_id":"r_1","offset":4096}'`.
+  (default 330 seconds) the CLI polls `script_run_status` until the run finishes, printing output as it
+  arrives. A finished run exits 0 whatever the script's own exit code; that code is in the output
+  (`exit_code` in `--json`, with the whole output in `output`). Without `--wait` it prints the output so far,
+  and stderr gets `state …`, `exit_code …` (when known) and `run_id …`, then, while the run is still going,
+  the line to continue with. If a `--wait` ends early (`--timeout`, or the server's own limit) it is exit 5
+  `wait_limit`, and the message holds that line, such as
+  `olympus tool script_run_status '{"run_id":"r_1","offset":4096}'`. At most 10 `ARG`s; put flags meant for the
+  script after `--`.
 
 ```sh
 olympus scripts read collectors/daily.py --org acme
@@ -691,6 +702,8 @@ olympus scripts undo collectors/daily.py --sha256 <hex> --org acme
 - `artifacts upload` is text only (UTF-8, 256 KB at most); the name defaults to the file's name and is
   required with `-`. For a binary or bigger file, ask for a link with `olympus tool artifact_upload_url`
   and `curl` to it.
+- `artifacts get` prints the file text; when more remains, stderr says `more: --offset N`. An image prints a
+  one-line summary on a terminal; `--json` has the data.
 - `blueprint show` runs `blueprint_read`. Where Blueprint is off for the organization, `blueprint_*` and
   `dashboard_*` are hidden from `tools/list` and a call returns a tool error (exit 6).
 

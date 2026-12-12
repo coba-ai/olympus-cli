@@ -90,6 +90,17 @@ olympus ask AGENT TEXT|- [--session ID] [--timeout SECONDS] [--no-wait]   # - re
 olympus sessions [--closed | --all] [--agent SLUG] [--page N]
 olympus session get <id> [--after MSG_ID] | session close <id>
 olympus browser attach [CODE] [--name N] [--allow-origin HOST[:PORT]]...   # lend this computer's browser to the org's agent
+olympus guide                       # the rules for working with this organization (owners and admins)
+olympus tools                       # the organization's agent tools
+olympus tool NAME [JSON|-]          # call any tool with a JSON arguments object (- reads it from stdin)
+olympus memory search QUERY [--scope org|private|both] [--limit N] | get SLUG | save SLUG TEXT|- [--private]
+olympus artifacts list [--session ID] | get SESSION ARTIFACT [--offset N] [--length N] | upload SESSION FILE|- [--name NAME]
+olympus skills list [--agent P] | read PATH [--agent P]
+olympus scripts list | read PATH [--offset N] | logs CRON [--profile P] [--limit N]
+olympus scripts run PATH [ARG...] [--profile P] [--wait] [--timeout S]   # flags for ARG go after --
+olympus scripts edit PATH --sha256 S --why TEXT (--file PATH|- | --old TEXT --new TEXT)
+olympus scripts undo PATH --sha256 S [--backup ID] [--why TEXT]
+olympus blueprint show
 olympus briefing [--day YYYY-MM-DD] [--request]
 olympus version | --version
 ```
@@ -313,6 +324,21 @@ so the CLI cannot tell a revoked token from an unreachable machine. Either one s
 reconnection attempts (1 s doubling to 60 s, jittered, ten of them) and then exit 5. Only a close on a live
 connection is specific: revoked is exit 2, replaced is exit 6.
 
+## External agent tools
+
+`guide`, `tools`, `tool`, `memory`, `artifacts`, `skills`, `scripts` and `blueprint` call the organization's
+agent tools (memory, session files, skills, scripts, Blueprint, and more through `olympus tool`). They are for
+owners and admins only: any other member is exit 4 `forbidden`. Start with `olympus guide`, which prints the
+rules, then `olympus tools` for the list. Reference and examples: [`docs/API.md`](docs/API.md#external-agent-tools-mcp).
+
+For these commands `--json` is the stable contract; the text output, piped or not, may change. Per-tool commands
+print `{"data":…}`; `olympus tool --json` prints the raw tool result. Exit codes: 4 `forbidden`; 5 includes
+`machine_unavailable` (the organization's machine is unreachable or busy: retry) and `wait_limit` (a
+`scripts run --wait` ended early, the message has the line to continue), and on a write (`memory save`,
+`artifacts upload`, `scripts edit|undo|run`) exit 5 means the outcome is unknown: check before retrying;
+6 `tool_error` (the tool said no; the message says why) or `invalid_params`. `scripts edit` and `undo` need the
+`sha256` that `scripts read` prints on stderr.
+
 ## Environment
 
 | Variable | Meaning |
@@ -334,8 +360,8 @@ alone.
 
 Human mode depends on where stdout goes. On a terminal you get headers, aligned columns, relative
 times ("3h ago"; a time in the future reads `+5m`, `+3h` or `+8d`, and beyond 30 days it is the ISO date, while piped and `--json` output are unaffected), a `*` on the default org in `org list`, and full-sentence confirmations; control
-characters in server text are stripped from stdout on a terminal and server text in error messages is cleaned on stderr too (except with `--json`, where stderr is the error body as sent). Piped or redirected, you get plain tab-separated lines that
-scripts can rely on and that will not change. `olympus org list | cat` forces the plain form. No colour is
+characters in server text are stripped from stdout on a terminal and server text in error messages is cleaned on stderr too (except with `--json`, where stderr is the error body as sent). Piped or redirected, the existing commands give plain tab-separated lines that
+scripts can rely on and that will not change (not the external agent tools below: their text may change). `olympus org list | cat` forces the plain form. No colour is
 emitted, so `NO_COLOR` does not apply. `webhook create` shows the signing secret once, in both forms, only when the response's `secret` is not null. `--json` prints the API body as-is (three exceptions: `tasks` with list filters narrows `data.tasks` and leaves every other key as sent; a webhook whose `approval` is `pending` or `rejected` adds a top-level `hint` with the sentence to show a person, and prints that same sentence on stderr; `crons run --wait` prints `{data:{run}}` for the closed receipt, the same shape as the 202, rather than the runs page it polled; `crm automation run --wait` prints that same `{data:{run}}`), one compact line
 (`org list` → `{data:[…]}`, `org use` → `{data:{org}}`, `delete` → `{data:{id,deleted:true}}`,
 `logout` → `{data:{deleted}}`, `task delete` and `subscription delete` → `{data:{id,deleted:true}}`; `task delegate`, `day …` → the response body; `task breakdown` and `task breakdown-status` → the last status
