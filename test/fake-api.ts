@@ -61,6 +61,12 @@ export type FakeState = {
   breakdowns: Record<string, BreakdownReceipt>;
   // the steps the next started receipt gets; default queued, running, succeeded
   breakdownSteps?: string[];
+  // MCP endpoint. mcp[name] = value | array consumed in order | (args, callNo) => value; a value is a result ({content}) or {isError, text}.
+  // Default is an echo of the call. mcpUnknown names answer -32602 "Unknown tool."; mcpAgentTokens are treated as agent_turn tokens (403).
+  mcp: Record<string, any>;
+  mcpUnknown: string[];
+  mcpAgentTokens: string[];
+  mcpCalls: { method: string; name?: string; arguments?: unknown; origin: string | null }[];
 };
 export type BreakdownReceipt = {
   id: string; org: string; task_id: string; week: string; agent: string; steps: string[]; status: string;
@@ -666,7 +672,7 @@ function sessionsApi(state: FakeState, org: string, me: { id: string; name: stri
 
 export function startFake(): { url: string; state: FakeState; stop(): void } {
   let n = 2;
-  const state: FakeState = { requests: [], webhooks: { acme: [], beta: [] }, tasks: {}, days: {}, crm: seedCrm(), idempotency: {}, subscriptions: seedSubscriptions(), today: new Date().toISOString().slice(0, 10), sessions: {}, briefings: {}, turns: [], browserPair: seedBrowserPair(), breakdowns: {} };
+  const state: FakeState = { requests: [], webhooks: { acme: [], beta: [] }, tasks: {}, days: {}, crm: seedCrm(), idempotency: {}, subscriptions: seedSubscriptions(), today: new Date().toISOString().slice(0, 10), sessions: {}, briefings: {}, turns: [], browserPair: seedBrowserPair(), breakdowns: {}, mcp: {}, mcpUnknown: [], mcpAgentTokens: [], mcpCalls: [] };
   state.tasks = seedTasks(state.today);
   state.sessions = seedSessions(new Date().toISOString());
   state.briefings = seedBriefings(state.today);
@@ -759,7 +765,7 @@ export function startFake(): { url: string; state: FakeState; stop(): void } {
           (r === "orgs" && !!org && ((sub === "agents" && seg.length === 5) || (sub === "people" && seg.length === 5) || (sub === "tags" && seg.length === 5) ||
             (sub === "tasks" && (seg.length === 5 || seg.length === 6 || (seg.length === 7 && (seg[6] === "subtasks" || seg[6] === "delegate" || seg[6] === "breakdown" || seg[6] === "breakdowns")) || (seg.length === 8 && seg[6] === "subtasks"))) || (sub === "breakdowns" && seg.length === 6) || (sub === "days" && (seg.length === 5 || seg.length === 6)) || (sub === "webhooks" && (seg.length === 5 || seg.length === 6)) ||
             (sub === "crm" && seg.length >= 6 && seg.length <= 9 && ["pipelines", "tags", "search", "tasks", "deals", "people", "companies"].includes(seg[5]!)) ||
-            (sub === "subscriptions" && seg.length >= 5 && seg.length <= 7) || (sub === "sessions" && seg.length >= 5 && seg.length <= 7) || (sub === "briefings" && seg.length === 6) || (sub === "event_types" && seg.length === 5))));
+            (sub === "subscriptions" && seg.length >= 5 && seg.length <= 7) || (sub === "sessions" && seg.length >= 5 && seg.length <= 7) || (sub === "briefings" && seg.length === 6) || (sub === "event_types" && seg.length === 5) || (sub === "mcp" && seg.length === 5))));
       if (!known) return notFound();
 
       const who = WHO[(req.headers.get("authorization") ?? "").replace(/^Bearer /, "")];
@@ -784,6 +790,42 @@ export function startFake(): { url: string; state: FakeState; stop(): void } {
       const operator = who.roles[org!] === "operator";
       const forbidden = () => err(403, "forbidden", "You are not allowed to do that.");
       const reply = ([st, o]: Res) => send(st, o);
+      if (sub === "mcp") {
+        if (req.method !== "POST") return notFound();
+        const msg: any = body;
+        const rpcErr = (status: number, code: number, message: string) => send(status, { jsonrpc: "2.0", id: msg?.id ?? null, error: { code, message } });
+        const token = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        if (state.mcpAgentTokens.includes(token)) return rpcErr(403, -32001, "Not available to agent sessions.");
+        if (!operator) return rpcErr(403, -32001, "Not available for your role (owners only).");
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || msg.id === undefined || typeof msg.method !== "string")
+          return rpcErr(400, -32600, "Invalid Request.");
+        const ok = (result: unknown) => send(200, { jsonrpc: "2.0", id: msg.id, result });
+        const params = msg.params ?? {};
+        const name = params.name, args = params.arguments;
+        state.mcpCalls.push({ method: msg.method, name, arguments: args, origin: req.headers.get("origin") });
+        if (msg.method === "initialize") {
+          const who2 = usersOf(org!).find((p) => p.t === token);
+          return ok({
+            protocolVersion: "2025-03-26", serverInfo: { name: "fake-olympus", version: "0" }, capabilities: { tools: {} },
+            instructions: `You are connected as ${who2?.name ?? "someone"} in ${NAMES[org!] ?? org} (${who.roles[org!]}).\n\nSave durable facts with brain_save.\n\nAsk before you edit a script.`,
+          });
+        }
+        if (msg.method === "tools/list")
+          return ok({ tools: [
+            { name: "brain_search", description: "Search the org brain.", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+            { name: "scripts_list", description: "List scripts.", inputSchema: { type: "object", properties: {} } },
+          ] });
+        if (msg.method !== "tools/call") return rpcErr(200, -32601, "Method not found.");
+        if (state.mcpUnknown.includes(name)) return rpcErr(200, -32602, "Unknown tool.");
+        if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) return rpcErr(200, -32602, "Arguments must be an object.");
+        const callNo = state.mcpCalls.filter((c) => c.name === name).length;
+        let v = state.mcp[name];
+        if (Array.isArray(v)) v = v.shift();
+        else if (typeof v === "function") v = v(args ?? {}, callNo);
+        if (v === undefined) v = { content: [{ type: "text", text: JSON.stringify({ name, arguments: args ?? {} }) }] };
+        if (v?.isError) return ok({ content: [{ type: "text", text: v.text }], isError: true });
+        return ok(v);
+      }
       if (sub === "crm") {
         const run = () => crmApi((state.crm[org!] ??= { pipelines: [], deals: [], people: [], companies: [] }), req.method, seg.slice(5), u.searchParams, body, operator, who.email);
         const route = `${req.method} ${seg.slice(5).join("/")}`;

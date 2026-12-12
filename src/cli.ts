@@ -5,6 +5,7 @@ import {
   CliError, DEFAULT_HOST, api, defaultOrg, envKey, deleteCreds, deviceLogin, fail, loginWithToken, print, readCreds,
   resolveHost, resolveOrg, resolveToken, seg, usage, writeCreds, type Api, type Creds, type Exit, type Io, type Me, type OrgSource,
 } from "./core";
+import { agentToolsPlan } from "./agent-tools";
 import { askPlan } from "./ask";
 import { briefingPlan } from "./briefing";
 import { browserPlan } from "./browser";
@@ -12,6 +13,7 @@ import { automationPlan } from "./crm-automations";
 import { crmPlan } from "./crm";
 import { cronsPlan } from "./crons";
 import { dayPlan } from "./days";
+import { scriptsPlan } from "./scripts";
 import { sessionsPlan } from "./sessions";
 import { subscriptionPlan } from "./subscriptions";
 import { checkFlags, taskPlan } from "./tasks";
@@ -66,6 +68,13 @@ const USAGE = `usage: olympus <command> [flags]
   browser attach [CODE] [--name N] [--allow-origin HOST[:PORT]]...   lend this computer's browser to the org's agent
     CODE comes from Settings → Rafita; omit it to re-attach this computer. Holds the connection until Ctrl-C.
     The browser starts when the agent's workbench connects, in a throwaway profile, and all of its traffic leaves through the organization.
+  guide | tools | tool NAME [JSON|-] | blueprint show
+  memory search QUERY [--scope org|private|both] [--limit N] | get SLUG | save SLUG TEXT|- [--private]
+  artifacts list [--session ID] | get SESSION ARTIFACT [--offset N] [--length N] | upload SESSION FILE|- [--name NAME]
+  skills list [--agent P] | read PATH [--agent P]
+  scripts list | read PATH [--offset N] | logs CRON [--profile P] [--limit N]
+  scripts run PATH [ARG...] [--profile P] [--wait] [--timeout S]   (flags for ARG go after --)
+  scripts edit PATH --sha256 S --why TEXT (--file PATH|- | --old TEXT --new TEXT) | undo PATH --sha256 S [--backup ID] [--why TEXT]
   briefing [--day YYYY-MM-DD] [--request]   version | --version
 global flags: --json --host URL --org SLUG -h
 env: OLYMPUS_API_KEY OLYMPUS_HOST OLYMPUS_ORG OLYMPUS_CHROME
@@ -96,6 +105,8 @@ const OPTIONS = {
   event: { type: "string", multiple: true }, "allow-origin": { type: "string", multiple: true },
   session: { type: "string" }, timeout: { type: "string" }, after: { type: "string" }, day: { type: "string" },
   wait: { type: "boolean" }, closed: { type: "boolean" }, all: { type: "boolean" }, request: { type: "boolean" },
+  scope: { type: "string" }, limit: { type: "string" }, offset: { type: "string" }, length: { type: "string" }, sha256: { type: "string" },
+  why: { type: "string" }, old: { type: "string" }, backup: { type: "string" }, file: { type: "string" }, private: { type: "boolean" },
   archived: { type: "boolean" }, none: { type: "boolean" }, active: { type: "boolean" }, inactive: { type: "boolean" },
 } as const;
 const LEGACY = ["yes", "name", "agent", "instructions", "instructions-file", "full-tools", "with-token", "browser"];
@@ -509,6 +520,10 @@ export async function run(argv: string[], io: Io): Promise<Exit> {
       plan = subscriptionPlan(pos, v, io, json, now);
     } else if (cmd === "sessions" || cmd === "session") {
       plan = sessionsPlan(pos, v, io, json, now);
+    } else if (["guide", "tools", "tool", "memory", "artifacts", "skills", "blueprint"].includes(cmd!)) {
+      plan = agentToolsPlan(pos, v, io, json, now, signal);
+    } else if (cmd === "scripts") {
+      plan = scriptsPlan(pos.slice(1), v, io, json, now, signal);
     } else if (cmd === "briefing") {
       plan = briefingPlan(pos, v, io, json, now);
     } else if (cmd === "ask") {
@@ -526,7 +541,8 @@ export async function run(argv: string[], io: Io): Promise<Exit> {
     // ask, `task breakdown`, the --wait forms of `task breakdown-status`, `crons run` and `crm automation run` are the
     // commands a Ctrl-C must stop without leaving the request hung.
     const long = cmd === "ask" || (cmd === "task" && sub === "breakdown") ||
-      (v.wait === true && (cmd === "crons" || (cmd === "task" && sub === "breakdown-status") || (cmd === "crm" && sub === "automation" && arg === "run")));
+      (v.wait === true && (cmd === "crons" || (cmd === "task" && sub === "breakdown-status") || (cmd === "crm" && sub === "automation" && arg === "run"))) ||
+      (cmd === "scripts" && v.wait === true);
     const call = api(host, resolveToken(host, io, creds), undefined, long ? signal : undefined);
     let meCache: Promise<Me> | undefined;
     const me = () => (meCache ??= call("GET", "/me").then((b) => b.data as Me));
