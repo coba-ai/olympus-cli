@@ -535,6 +535,190 @@ GET    /orgs/:org/crons/:id/runs[?page] → {data:[run], page, per, more}
   until your own deadline; honour `Retry-After`.
 - 422 `invalid` is `details.fields`, as elsewhere. The prompt, the script and a pause note are data.
 
+## External agent tools (MCP)
+
+One endpoint gives a person the same tools an external coding agent gets: memory, session files, skills,
+scripts, crons, CRM, Blueprint and more. The CLI calls it for you (commands below); any MCP client can too.
+
+```
+POST /orgs/:org/mcp        Authorization: Bearer oly_…        Content-Type: application/json
+```
+
+- The bearer is the token `olympus login` stores, or `OLYMPUS_API_KEY`. It acts as the person who made it:
+  memory notes and script edits are recorded as that person, through an external agent.
+- Owners and admins only. A non-member, or an unknown organization, is 404 `not_found`. A member without
+  the role gets HTTP 403 with a JSON-RPC body whose `error.code` is `-32001`. An organization agent's own
+  key is refused the same way.
+- Do not send an `Origin` header; a foreign one is 403. The CLI sends none.
+- JSON-RPC 2.0, stateless: one JSON object per POST (no batches), one JSON reply (no sessions, no SSE).
+  A body without `jsonrpc` or `id` is HTTP 400 with `-32600`.
+
+```
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+← {"jsonrpc":"2.0","id":1,"result":{"instructions":"…", …}}
+
+→ {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+← {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name","description","inputSchema","annotations?"}]}}
+
+→ {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":"pricing"}}}
+← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"…"}]}}
+← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"why"}],"isError":true}}
+```
+
+- `initialize` returns `instructions`: the rules for working with Olympus (who you act as, this
+  organization's and your own rules, the tool list). It is capped; the full text is the `olympus_rules` tool.
+  `olympus guide` prints it.
+- `tools/list` is per organization: a tool switched off for the organization is not listed.
+  `olympus tools` is the live list; the table below is a snapshot.
+- `tools/call` returns `content` blocks, mostly one `text` block (often JSON, as a string). A tool that
+  says no returns HTTP 200 with `isError: true` and the reason as text, including a missing required
+  argument. A tool that is not listed for the organization answers like that too.
+- Protocol errors are JSON-RPC `error`s: `-32602` with "Unknown tool." or "Arguments must be an object.".
+
+### Tools
+
+`*` is required. Reads are safe to repeat; the rest change something.
+
+| tool | arguments | what it does | CLI |
+|---|---|---|---|
+| `olympus_rules` | | the full rules text | `olympus tool olympus_rules` |
+| `brain_search` | `query*`, `scope` (`org`/`private`/`both`), `limit` (1-20) | search shared memory and your private notes | `olympus memory search "pricing" --scope org --limit 5` |
+| `brain_read` | `slug*` | read one memory page | `olympus memory get clients/acme` |
+| `brain_save` | `slug*`, `content*`, `private` | write a page (100 KB max) | `olympus memory save clients/acme "Renews in March" --private` |
+| `artifacts_list` | `session_id` | files in your sessions, newest first | `olympus artifacts list --session s_1` |
+| `artifact_read` | `session_id*`, `artifact_id*`, `offset`, `length` (1-61440) | read a file, a page at a time (an image comes back as an image) | `olympus artifacts get s_1 af_1 --offset 0 --length 20000` |
+| `artifact_upload` | `session_id*`, `name*`, `text*` (256 KB max) | add a text file to a session | `olympus artifacts upload s_1 notes.md` |
+| `artifact_upload_url` | `session_id*`, `name*` | one-time link to upload a big or binary file with curl | `olympus tool artifact_upload_url '{"session_id":"s_1","name":"logo.png"}'` |
+| `artifact_download_url` | `session_id*`, `artifact_id*` | one-time link to download a file with curl | `olympus tool artifact_download_url '{"session_id":"s_1","artifact_id":"af_1"}'` |
+| `skills_list` | `agent` | shared skills, or one agent's | `olympus skills list --agent zeus` |
+| `skill_read` | `path*`, `agent` | read a skill file, or list a directory | `olympus skills read my-skill/SKILL.md` |
+| `scripts_list` | | scripts, collectors and workflow files on the machine | `olympus scripts list` |
+| `script_read` | `path*`, `offset` | read a script in 64 KB pages, with its `sha256` | `olympus scripts read collectors/daily.py` |
+| `script_edit` | `path*`, `why*`, `expected_sha256*`, `content` or `old_text`+`new_text` | edit a script; the old file is backed up | `olympus scripts edit collectors/daily.py --sha256 <hex> --why "fix date" --old 2025 --new 2026` |
+| `script_backups` | `path*` | a script's backups (30 days, newest 20) | `olympus tool script_backups '{"path":"collectors/daily.py"}'` |
+| `script_undo` | `path*`, `expected_sha256*`, `backup_id`, `why` | put a script back as before an edit | `olympus scripts undo collectors/daily.py --sha256 <hex>` |
+| `script_run` | `path*`, `args` (up to 10), `profile` | run a script now | `olympus scripts run collectors/daily.py --wait` |
+| `script_run_status` | `run_id*`, `offset` | a run's state, exit code and output from `offset` | `olympus tool script_run_status '{"run_id":"r_1","offset":0}'` |
+| `cron_logs` | `id*`, `profile`, `limit` (1-5) | newest outputs of a cron, by id or exact name | `olympus scripts logs morning --limit 3` |
+| `factory_status` | `unit`, `period` | what the Factory screen shows for a unit | `olympus tool factory_status '{"unit":"main"}'` |
+| `crons_list` | | the organization's crons | `olympus tool crons_list` |
+| `cron_show` | `id*` | one cron and its recent runs | `olympus tool cron_show '{"id":"morning"}'` |
+| `cron_create` | `name*`, `schedule*`, `prompt*`, `profile` | create a cron (live at once) | `olympus tool cron_create '{"name":"Morning","schedule":"weekdays at 7:00","prompt":"Read the board"}'` |
+| `cron_update` | `id*`, `name`, `schedule`, `prompt`, `script` | change a cron | `olympus tool cron_update '{"id":"morning","schedule":"weekdays at 8:00"}'` |
+| `cron_pause` | `id*` | pause a cron | `olympus tool cron_pause '{"id":"morning"}'` |
+| `cron_resume` | `id*` | resume a paused cron | `olympus tool cron_resume '{"id":"morning"}'` |
+| `cron_run` | `id*` | run a cron once, now | `olympus tool cron_run '{"id":"morning"}'` |
+| `crm_search` | `q*`, `entity` (`deal`/`person`/`company`) | search by name | `olympus tool crm_search '{"q":"acme"}'` |
+| `crm_pipelines` | `archived` | pipelines and their stages | `olympus tool crm_pipelines` |
+| `crm_deals` | `status`, `pipeline`, `stage`, `owner`, `q`, `sort`, `archived`, `page` | list deals, 50 a page | `olympus tool crm_deals '{"status":"open"}'` |
+| `crm_deal` | `id*` | one deal with notes and tasks | `olympus tool crm_deal '{"id":"d_1"}'` |
+| `crm_deal_create` | `name`, `amount`, `currency`, `next_action`, `pipeline`, `stage`, `owner`, … | create a deal | `olympus tool crm_deal_create '{"name":"Acme renewal","pipeline":"sales"}'` |
+| `crm_deal_update` | `id*`, deal fields, `tags`, `lost_reason`, `version` | change a deal | `olympus tool crm_deal_update '{"id":"d_1","next_action":"Call Ada"}'` |
+| `crm_deal_move` | `id*`, `stage*`, `from_stage`, `pipeline` | move a deal to another stage | `olympus tool crm_deal_move '{"id":"d_1","stage":"won"}'` |
+| `crm_deal_note` | `id*`, `body*` | add a note to a deal | `olympus tool crm_deal_note '{"id":"d_1","body":"Sent the quote"}'` |
+| `crm_deal_task` | `id*`, `title*`, `due_at`, `assignee` | add a task to a deal | `olympus tool crm_deal_task '{"id":"d_1","title":"Follow up","due_at":"2026-12-20T09:00:00Z"}'` |
+| `crm_records` | `entity*` (`person`/`company`), `q`, `sort`, `archived`, `page` | list people or companies | `olympus tool crm_records '{"entity":"company"}'` |
+| `crm_record` | `entity*`, `id*` | one person or company | `olympus tool crm_record '{"entity":"person","id":"p_1"}'` |
+| `crm_record_create` | `entity*`, then the person's or company's fields | create a person or company | `olympus tool crm_record_create '{"entity":"company","name":"Acme"}'` |
+| `crm_record_update` | `entity*`, `id*`, fields, `tags`, `version` | change a person or company | `olympus tool crm_record_update '{"entity":"person","id":"p_1","tags":["vip"]}'` |
+| `google_request` | `method*` (`GET`/`POST`/`PUT`), `url*`, `query`, `body` | call a Google API with your own Google connection | `olympus tool google_request '{"method":"GET","url":"https://gmail.googleapis.com/gmail/v1/users/me/labels"}'` |
+| `notion_call` | `tool*`, `arguments` | read or search Notion with your own connection | `olympus tool notion_call '{"tool":"notion-search","arguments":{"query":"roadmap"}}'` |
+| `org_agent_delegate` | `task*`, `title` | hand a job to the organization's default agent | `olympus tool org_agent_delegate '{"task":"Check the pricing page"}'` |
+| `org_agent_session` | `session_id*`, `after` | read that session's messages | `olympus tool org_agent_session '{"session_id":"s_1"}'` |
+| `org_agent_message` | `session_id*`, `text*` | send a follow-up in that session | `olympus tool org_agent_message '{"session_id":"s_1","text":"Go on"}'` |
+| `whatsapp_draft` | `to*`, `text*` (4096 max) | queue a draft from your own WhatsApp for approval | `olympus tool whatsapp_draft '{"to":"+15550100","text":"Hi"}'` |
+| `blueprint_read` | | the organization's Blueprint, with its `sha256` | `olympus blueprint show` |
+| `blueprint_update` | `document*`, `base_sha256*`, `note`, `draft_sha256` | save the whole Blueprint | `olympus tool blueprint_update - < update.json` |
+| `dashboard_read` | | the Dashboard, with its `sha256` | `olympus tool dashboard_read` |
+| `dashboard_update` | `document*`, `base_sha256*` | save the whole Dashboard | `olympus tool dashboard_update - < dashboard.json` |
+| (`initialize`) | | the rules text | `olympus guide` |
+| (`tools/list`) | | the tools this organization has | `olympus tools` |
+
+Org selection works as for every command (`--org acme` or the saved default). `olympus tool NAME [JSON|-]`
+takes the arguments object as JSON, or `-` for stdin; it defaults to `{}`.
+
+### CLI behaviour
+
+Text is the default and may change. `--json` is the stable contract:
+
+- Per-tool commands print `{"data":<payload>}` on one line: the tool's JSON, else its text, else its
+  content blocks. `guide` prints `{"data":{"instructions":"…"}}` and `tools` prints `{"data":{"tools":[…]}}`.
+- `olympus tool` prints the raw MCP `result` (`content`, and `isError` when set), not wrapped in `data`.
+  A tool that said no is exit 6 with the error on stderr; there is no result on stdout.
+- Errors go to stderr as `{"error":{"code","message"}}`.
+- The text forms (piped or not) are for people and may change; do not parse them.
+
+```sh
+olympus memory search "pricing" --org acme --json
+olympus tool crm_deals '{"status":"open"}' --org acme --json
+olympus guide --org acme
+```
+
+| exit | meaning |
+|---|---|
+| 0 | ok |
+| 1 | usage, including invalid JSON for `olympus tool`, and an upload that is not UTF-8 text or is over 256 KB |
+| 2 | not signed in, or a bad token |
+| 3 | not a member, or unknown organization; or `unknown_tool` |
+| 4 | `forbidden`: not an owner or admin, or an organization agent's key |
+| 5 | network, timeout, 429 or 5xx; `machine_unavailable` (the machine is unreachable or busy, or Olympus had an internal error: retry); `wait_limit` (`scripts run --wait` ended early: still running); `changed_while_reading` (a script changed between pages: read again); `invalid_request` (the CLI sent a bad envelope); `rpc_error` (another JSON-RPC error); `bad_response` (the reply was not what the CLI expects) |
+| 6 | `tool_error`: the tool said no, and the message says why; also `invalid_params` |
+| 130 | Ctrl-C, while waiting or while starting a run |
+
+On exit 5 from a write (memory save, artifacts upload, scripts edit, undo or run) the message ends with
+"(outcome unknown; check before retrying)": check before retrying. `olympus tool` does not add that sentence,
+so after exit 5 from a writing tool called that way, check as well.
+
+### Scripts
+
+- `edit` and `undo` need the `sha256` that `scripts read` shows; the server refuses a stale write.
+- `scripts read PATH` without `--offset` reads every page; `--offset N` reads one. Output is byte-exact when
+  piped, so `scripts read` can feed `scripts edit --file -`. The text goes to stdout; stderr gets `sha256 <hex>`,
+  then `redacted N` when N secrets are masked (`--json` keeps the server's count; 0 means none) and, for one page, `more: --offset N` when there is more.
+  `--json` gives `{"data":{"path","content","sha256","bytes","redacted"}}` (one page: the page as the server
+  sent it, with `next_offset`). If the file changes between pages the CLI stops with exit 5
+  `changed_while_reading`.
+- Where the read says `redacted`, secrets are masked in what you see: change it with `--old/--new`, not
+  `--file`, or the masks would be written back. `scripts run` and `scripts logs` report the same `redacted N`
+  on stderr.
+- `scripts list` prints a table of the files (`--json` has the whole payload: `truncated`, `roots`, `files`); stderr
+  says `truncated` when more files exist. `scripts logs CRON [--profile P] [--limit N]` prints, for each output,
+  a `== <time> ==` line and the output text (byte-exact when piped); `--json` has `outputs` with `at`, `content`
+  and `redacted`.
+- `scripts run PATH [ARG…] [--profile P]` starts a run and waits briefly. With `--wait [--timeout S]`
+  (default 330 seconds) the CLI polls `script_run_status` until the run finishes, printing output as it
+  arrives, and reading on after the run finishes until its output is all there (the server returns it in 64 KB
+  pages). A finished run exits 0 whatever the script's own exit code; that code is in the output
+  (`exit_code` in `--json`, with the whole output in `output`). Without `--wait` it prints the output so far,
+  and stderr gets `state …`, `exit_code …` (when known) and `run_id …`, then, while the run is still going,
+  the line to continue with. If a `--wait` ends early (`--timeout`, or the server's own limit) it is exit 5
+  `wait_limit`, and the message holds that line (`--timeout` only goes with `--wait`; with `--json` the error's
+  `details` also hold `{run_id, output, next_offset}`: the output captured so far), such as
+  `olympus tool script_run_status '{"run_id":"r_1","offset":4096}'`. At most 10 `ARG`s; put flags meant for the
+  script after `--`.
+
+```sh
+olympus scripts read collectors/daily.py --org acme
+olympus scripts edit collectors/daily.py --sha256 <hex> --why "fix date" --file fixed.py --org acme
+olympus scripts run collectors/daily.py --wait --timeout 120 --org acme
+olympus scripts undo collectors/daily.py --sha256 <hex> --org acme
+```
+
+### Artifacts and Blueprint
+
+- `artifacts upload` is text only (UTF-8, 256 KB at most); the name defaults to the file's name and is
+  required with `-`. For a binary or bigger file, ask for a link with `olympus tool artifact_upload_url`
+  and `curl` to it.
+- `artifacts list` prints one row per file (session_id, title, id, name, kind, size; a session with no files gets a
+  row of dashes); `--json` has the sessions with their `artifacts`.
+- `memory get` prints the page `content` as is when piped; `--json` has `{slug, content, author}`.
+- `memory save --private` stores the page under your own private area (`private/u<id>/SLUG` on the server), so the
+  slug a later `memory search` shows is that longer one, not the one you gave.
+- `artifacts get` prints the file text; when more remains, stderr says `more: --offset N`. An image prints a
+  one-line summary, on a terminal or not; `--json` has the data.
+- `blueprint show` runs `blueprint_read`. Where Blueprint is off for the organization, `blueprint_*` and
+  `dashboard_*` are hidden from `tools/list` and a call returns a tool error (exit 6).
+
 ## CRM
 
 Everything is under `/orgs/:org/crm`. Reading is open to any member. Every write needs `operator`, except
