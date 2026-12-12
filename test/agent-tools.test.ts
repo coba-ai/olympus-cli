@@ -269,6 +269,14 @@ test("blueprint show: key values and the document", async () => {
   expect(JSON.parse((await cli(["blueprint", "show", "--json", ...O])).out).data.sha256).toBe("abc");
 });
 
+test("blueprint show: a null document prints no document block", async () => {
+  fake.state.mcp.blueprint_read = text(JSON.stringify({ exists: false, sha256: null, document: null }));
+  const r = await cli(["blueprint", "show", ...O]);
+  expect(r.out).toMatch(/exists\s+false/);
+  expect(r.out).not.toContain("null\n\n");
+  expect(r.out.trimEnd().split("\n").pop()).not.toBe("null");
+});
+
 test("the token never reaches stdout or stderr", async () => {
   fake.state.mcp.brain_read = { isError: true, text: "nope" };
   for (const args of [["guide"], ["tools"], ["memory", "get", "x"], ["memory", "get", "x", "--json"], ["tool", "zz", "nope"], ["guide", "--org", "nope"]]) {

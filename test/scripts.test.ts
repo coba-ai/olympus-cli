@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../src/cli";
 import { scriptsPlan } from "../src/scripts";
-import type { Io } from "../src/core";
+import { CliError, type Io } from "../src/core";
 import { startFake, TOKENS } from "./fake-api";
 
 const fake = startFake();
@@ -152,11 +152,11 @@ test("scripts list: a table of files, a truncation note, --json passes the paylo
 test("scripts logs: a == at == header and the raw content per output, redacted count on stderr", async () => {
   const logs = {
     cron_id: "c1", name: "morning", profile: "default",
-    outputs: [{ at: "2026-12-02 06:00", content: "one\ttab\r\nline", redacted: 2 }, { at: "2026-12-01 06:00", content: "two\n", redacted: 1 }],
+    outputs: [{ at: "2026-12-02T06:00:00", content: "one\ttab\r\nline", redacted: 2 }, { at: "2026-12-01T06:00:00", content: "two\n", redacted: 1 }],
   };
   fake.state.mcp.cron_logs = tx(logs);
   const t = await cli(["scripts", "logs", "morning"]);
-  expect(t.out).toBe("== 2026-12-02 06:00 ==\none\ttab\r\nline\n== 2026-12-01 06:00 ==\ntwo\n");
+  expect(t.out).toBe("== 2026-12-02T06:00:00 ==\none\ttab\r\nline\n== 2026-12-01T06:00:00 ==\ntwo\n");
   expect(t.err).toBe("redacted 3\n");
   fake.state.mcp.cron_logs = tx({ ...logs, outputs: [{ at: "t", content: "a\u001b]0;x\u0007b", redacted: 0 }] });
   const tty = await cli(["scripts", "logs", "morning"], { tty: true });
@@ -360,4 +360,53 @@ test("a teammate is refused with 4; the token never reaches stdout or stderr", a
   expect(r.code).toBe(4);
   const all = [r, await cli(["scripts", "list"]), await cli(["scripts", "run", "p", "--wait", "--json"]), await cli(["scripts", "edit", "p"])];
   for (const x of all) for (const tok of Object.values(TOKENS)) expect(x.out + x.err).not.toContain(tok);
+});
+
+test("--wait: a capped poll that times out client-side past the deadline is wait_limit, with details and hint", async () => {
+  const net = new CliError(5, { error: { code: "network_error", message: "request timed out" } });
+  const replies = [{ jsonrpc: "2.0", id: 1, result: tx(stObj({ output: "a", next_offset: 1 })) }];
+  let t = 0;
+  const api: any = async (_m: string, _p: string, _b: unknown, ms?: number) => {
+    const r = replies.shift();
+    if (r) return r;
+    expect(ms).toBeLessThan(25_000);
+    t = 21_000;
+    throw net;
+  };
+  const io: Io = { env: {}, home: "", stdin: async () => "", out: () => {}, err: () => {} };
+  const e: any = await scriptsPlan(["run", "p"], { wait: true, timeout: "20", json: true }, { ...io }, true, () => t).call(null, api, async () => "acme").catch((x) => x);
+  expect(e.exit).toBe(5);
+  expect(e.body.error.code).toBe("wait_limit");
+  expect(e.body.error.details).toEqual({ run_id: "r_1", output: "a", next_offset: 1 });
+  expect(e.body.error.message).toContain(`olympus tool script_run_status '{"run_id":"r_1","offset":1}'`);
+});
+
+test("--wait: any failed poll keeps its own exit and code, with run_id, output and the continue hint", async () => {
+  const hintOf = (m: string) => expect(m).toContain(`olympus tool script_run_status '{"run_id":"r_1","offset":1}'`);
+  // 401 after output, through a stubbed api
+  const replies = [{ jsonrpc: "2.0", id: 1, result: tx(stObj({ output: "a", next_offset: 1 })) }];
+  const api: any = async () => {
+    const r = replies.shift();
+    if (r) return r;
+    throw new CliError(3, { error: { code: "unauthorized", message: "token expired" } });
+  };
+  const io: Io = { env: {}, home: "", stdin: async () => "", out: () => {}, err: () => {} };
+  const e: any = await scriptsPlan(["run", "p"], { wait: true }, { ...io, out: () => {} }, true, () => 0).call(null, api, async () => "acme").catch((x) => x);
+  expect([e.exit, e.body.error.code]).toEqual([3, "unauthorized"]);
+  expect(e.body.error.details).toEqual({ run_id: "r_1", output: "a", next_offset: 1 });
+  hintOf(e.body.error.message);
+  // tool_error (exit 6) after output, end to end; text mode prints the run_id up front
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = [{ isError: true, text: "Script runner exploded." }];
+  const j = await cli(["scripts", "run", "p", "--wait", "--json"]);
+  const je = JSON.parse(j.err);
+  expect([j.code, je.error.code]).toEqual([6, "tool_error"]);
+  expect(je.error.details).toEqual({ run_id: "r_1", output: "a", next_offset: 1 });
+  hintOf(je.error.message);
+  fake.state.mcp.script_run = st({ output: "a", next_offset: 1 });
+  fake.state.mcp.script_run_status = [{ isError: true, text: "Script runner exploded." }];
+  const t = await cli(["scripts", "run", "p", "--wait"]);
+  expect(t.code).toBe(6);
+  expect(t.err).toContain("run_id r_1\n");
+  hintOf(t.err);
 });

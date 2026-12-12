@@ -521,7 +521,7 @@ export async function run(argv: string[], io: Io): Promise<Exit> {
     } else if (cmd === "sessions" || cmd === "session") {
       plan = sessionsPlan(pos, v, io, json, now);
     } else if (["guide", "tools", "tool", "memory", "artifacts", "skills", "blueprint"].includes(cmd!)) {
-      plan = agentToolsPlan(pos, v, io, json, now, signal);
+      plan = agentToolsPlan(pos, v, io, json);
     } else if (cmd === "scripts") {
       plan = scriptsPlan(pos.slice(1), v, io, json, now, signal);
     } else if (cmd === "briefing") {

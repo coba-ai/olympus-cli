@@ -35,8 +35,7 @@ function artifactRows(p: unknown): string {
 
 const first = (s: unknown) => clean(String(s ?? "").split("\n")[0]);
 
-// cli.ts passes (now, signal) to every plan; nothing here waits, so they are unused.
-export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, _now?: unknown, _signal?: unknown): Plan {
+export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean): Plan {
   const [cmd, sub] = pos;
   const where = pos.slice(0, cmd === "guide" || cmd === "tools" || cmd === "tool" ? 1 : 2).join(" ");
   // pos is the full positionals: n = how many follow the command word (and subcommand, for groups).
@@ -243,7 +242,7 @@ export function agentToolsPlan(pos: string[], v: Opts, io: Io, json: boolean, _n
           else pairs.push([k, x === null || x === undefined ? null : typeof x === "object" ? JSON.stringify(x) : String(x)]);
         }
         const head = keyValue(pairs);
-        return p.document === undefined ? head : `${head}\n\n${clean(JSON.stringify(p.document, null, 2), true)}`;
+        return p.document === undefined || p.document === null ? head : `${head}\n\n${clean(JSON.stringify(p.document, null, 2), true)}`;
       });
     };
   }

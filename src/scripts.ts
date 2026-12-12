@@ -1,4 +1,4 @@
-import { CliError, print, realSleep, usage, type Io } from "./core";
+import { CliError, print, realSleep, usage, type Exit, type Io } from "./core";
 import { clean } from "./format";
 import { callTool, int, isObj, payload, raw, render, unknownOutcome } from "./mcp";
 import { checkFlags, type Plan } from "./tasks";
@@ -181,12 +181,13 @@ function runPlan(rest: string[], v: Opts, io: Io, json: boolean, now: () => numb
       if (live(st) || chunk(st).length >= PAGE) io.err(hintLine(id, st.next_offset) + "\n");
       return;
     }
+    if (!json) io.err(`run_id ${clean(id)}\n`);
     const deadline = now() + secs * 1000;
     let all = chunk(st);
     if (!json) raw(io, all);
     // Every early end names where to continue: next_offset is what was captured, and with --json `details.output` holds it
     // (text mode already streamed it), so the hint and the details always agree.
-    const early = (exit: 5 | 130, code: string, message: string, e?: CliError) =>
+    const early = (exit: Exit, code: string, message: string, e?: CliError) =>
       new CliError(exit, { error: { ...(e?.body.error ?? {}), code: e?.body.error.code ?? code, message, ...(json ? { details: { run_id: id, output: all, next_offset: offsetOf(st) } } : {}) } }, e?.retryAfter, e?.location, e?.status);
     const cont = () => `Continue with: ${hintLine(id, st.next_offset)}`;
     const cancelled = () => early(130, "cancelled", `cancelled while waiting for run ${id}; it keeps running. ${cont()}`);
@@ -210,8 +211,10 @@ function runPlan(rest: string[], v: Opts, io: Io, json: boolean, now: () => numb
         st = status((await callTool(c, slug, "script_run_status", { run_id: id, offset: from }, ms)).result);
       } catch (e) {
         if (e instanceof CliError && (e.exit === 130 || signal.aborted)) throw cancelled();
-        if (e instanceof CliError && e.exit === 5) throw early(5, "wait_limit", `${e.body.error.message}; the run was started. ${cont()}`, e);
-        throw e;
+        if (!(e instanceof CliError)) throw e;
+        // st is still the pre-poll state: a capped poll that timed out client-side past the deadline is the wait limit, not a network error.
+        if (e.exit === 5 && live(st) && now() >= deadline) throw limit(`still running after ${secs}s`);
+        throw early(e.exit, "wait_limit", `${e.body.error.message}; the run was started. ${cont()}`, e);
       }
       const s = chunk(st);
       all += s;
