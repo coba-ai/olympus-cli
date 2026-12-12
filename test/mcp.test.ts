@@ -143,8 +143,6 @@ test("fail(): unknown_tool prints no org hint when none is passed", () => {
   fail(io, false, new CliError(3, { error: { code: "unknown_tool", message: "Unknown tool." } }));
   expect(lines.join("")).toBe("error: Unknown tool.\n");
 });
-// core.fail() adds the credentials.json org hint on every exit 3, including unknown_tool; fixing that is a core.ts change (reported).
-test.todo("fail(): unknown_tool prints no org hint even when the org came from credentials.json", () => {});
 
 test("payload", () => {
   expect(payload(text('{"a":1}'))).toEqual({ a: 1 });

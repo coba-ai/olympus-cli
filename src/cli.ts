@@ -566,7 +566,7 @@ export async function run(argv: string[], io: Io): Promise<Exit> {
     }
     return 0;
   } catch (e) {
-    if (e instanceof CliError) return fail(io, json, e, { orgFromCreds: byId ? undefined : orgFromCreds });
+    if (e instanceof CliError) return fail(io, json, e, { orgFromCreds: byId || e.body?.error?.code === "unknown_tool" ? undefined : orgFromCreds });
     throw e;
   }
 }
